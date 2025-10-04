@@ -28,8 +28,8 @@ class AccessibilityWatchdogService : Service() {
         const val EXTRA_BOUND = AssistCaptureService.EXTRA_BOUND
         const val ACTION_TICK = "com.example.spam_analyzer_v6.A11Y_TICK"
 
-        private const val HEARTBEAT_GRACE_MS = 5 * 60_000L  // 5 minutes
-        private const val HARD_TIMEOUT_MS = 12 * 60_000L    // 12 minutes
+        private const val HEARTBEAT_GRACE_MS = 2 * 60_000L  // 2 minutes (more aggressive)
+        private const val HARD_TIMEOUT_MS = 5 * 60_000L     // 5 minutes (faster detection)
     }
 
     private val mainH = Handler(Looper.getMainLooper())
@@ -46,7 +46,7 @@ class AccessibilityWatchdogService : Service() {
                     updateNotif()
                 }
                 ACTION_TICK -> {
-                    scheduleTick(60_000L)
+                    scheduleTick(30_000L)  // Check every 30 seconds instead of 60
                     checkNow()
                 }
             }
@@ -107,23 +107,35 @@ class AccessibilityWatchdogService : Service() {
 
             val stale = now - lastBeatAt > HEARTBEAT_GRACE_MS
             if (!lastBound || stale) {
-                Log.w(TAG, "suspect stale: bound=$lastBound stale=$stale")
+                Log.w(TAG, "⚠️ Service appears dead: bound=$lastBound stale=$stale lastBeat=${(now - lastBeatAt) / 1000}s ago")
                 
-                // Poke app to bring to foreground (rebinding nudge)
-                try {
-                    val pi = PendingIntent.getActivity(
-                        this, 10,
-                        Intent(this, MainActivity::class.java)
-                            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
-                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                    )
-                    pi.send()
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error sending pending intent: ${e.message}")
-                }
-
+                // Try to restart the service by toggling it
                 if (now - lastBeatAt > HARD_TIMEOUT_MS) {
-                    showFixAction("Tap to restart Accessibility service")
+                    Log.e(TAG, "🔴 CRITICAL: Service dead for ${(now - lastBeatAt) / 1000}s - attempting recovery")
+                    showFixAction("⚠️ Service crashed! Tap to restart")
+                    
+                    // Attempt automatic recovery via Shizuku if available
+                    try {
+                        if (ShizukuGrant.hasShizukuPermission()) {
+                            Log.i(TAG, "Attempting automatic service restart via Shizuku")
+                            A11yToggler.enableMyService(this)
+                        }
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Auto-recovery failed: ${e.message}")
+                    }
+                } else {
+                    // Poke app to bring to foreground (rebinding nudge)
+                    try {
+                        val pi = PendingIntent.getActivity(
+                            this, 10,
+                            Intent(this, MainActivity::class.java)
+                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
+                            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                        )
+                        pi.send()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error sending pending intent: ${e.message}")
+                    }
                 }
             }
             updateNotif()

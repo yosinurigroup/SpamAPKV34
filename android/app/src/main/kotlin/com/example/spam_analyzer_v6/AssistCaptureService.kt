@@ -21,6 +21,7 @@ import okhttp3.*
 import okhttp3.MediaType.Companion.toMediaTypeOrNull
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ConnectionPool
 import java.io.ByteArrayOutputStream
 import java.text.Normalizer
 import java.text.SimpleDateFormat
@@ -129,8 +130,17 @@ class AssistCaptureService : AccessibilityService() {
             .connectTimeout(30, TimeUnit.SECONDS)
             .readTimeout(60, TimeUnit.SECONDS)
             .writeTimeout(60, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(5, 5, TimeUnit.MINUTES))
+            .retryOnConnectionFailure(false)
             .build()
     }
+    
+    private val textRecognizer by lazy {
+        TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
+    }
+    
+    @Volatile private var processedCallsCount = 0
+    private val MEMORY_CLEANUP_THRESHOLD = 50
 
     private val BASE_URL = "https://spam-analyzer-backend-zr1v.onrender.com"
     private val ENDPOINT = "/api/screenshot/postscreenshot?debug=1"
@@ -203,7 +213,22 @@ class AssistCaptureService : AccessibilityService() {
             if (::workerThread.isInitialized) {
                 workerThread.quitSafely()
             }
+            
+            try {
+                textRecognizer.close()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error closing text recognizer: ${e.message}")
+            }
+            
+            try {
+                httpClient.dispatcher.executorService.shutdown()
+                httpClient.connectionPool.evictAll()
+            } catch (e: Exception) {
+                Log.e(TAG, "Error cleaning up HTTP client: ${e.message}")
+            }
+            
             instance = null
+            System.gc()
         } catch (e: Exception) {
             Log.e(TAG, "Error in onDestroy: ${e.message}", e)
         }
@@ -227,7 +252,7 @@ class AssistCaptureService : AccessibilityService() {
             }
             ACTION_REFRESH_KEYWORDS -> postRefreshKeywords()
         }
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun postRefreshKeywords() {
@@ -346,6 +371,13 @@ class AssistCaptureService : AccessibilityService() {
         workerHandler.removeCallbacksAndMessages(null)
         capInFlight = false
         currentSessionId = null
+        
+        processedCallsCount++
+        if (processedCallsCount >= MEMORY_CLEANUP_THRESHOLD) {
+            Log.i(TAG, "🧹 Forcing GC after $processedCallsCount calls")
+            System.gc()
+            processedCallsCount = 0
+        }
     }
 
     // ===== Token from FlutterSharedPreferences =====
@@ -425,9 +457,8 @@ class AssistCaptureService : AccessibilityService() {
     private fun ocrThenUpload(bitmap: Bitmap) {
         try {
             val image = InputImage.fromBitmap(bitmap, 0)
-            val recognizer = TextRecognition.getClient(TextRecognizerOptions.DEFAULT_OPTIONS)
 
-            recognizer.process(image)
+            textRecognizer.process(image)
                 .addOnSuccessListener { result: Text ->
                     try {
                         val rawText = result.text ?: ""
@@ -548,6 +579,12 @@ class AssistCaptureService : AccessibilityService() {
                         } else {
                             Log.i(TAG, "Body: $body")
                         }
+                    }
+                    
+                    try {
+                        httpClient.connectionPool.evictAll()
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Error evicting connections: ${e.message}")
                     }
                 }
             })
